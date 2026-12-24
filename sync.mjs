@@ -1,4 +1,4 @@
-// Mirrors the releases of UPSTREAM into MIRROR: same tags, same asset names, same bytes. Safe to run again at any time.
+// Mirrors the releases of UPSTREAM into MIRROR: same tags, same bytes, asset names under the current "camoucat-" prefix. Safe to run again at any time.
 // Needs Node 22+, gh and curl, and GH_TOKEN with contents:write on the mirror.
 //   node sync.mjs            mirror everything that is missing
 //   node sync.mjs --dry-run  only print what would be done
@@ -10,12 +10,10 @@ import { join } from "node:path";
 import { pipeline } from "node:stream/promises";
 
 const UPSTREAM = "daijro/camoucat";
-const MIRROR = process.env.GITHUB_REPOSITORY ?? "mewisme/camoufox-mirror";
+const MIRROR = process.env.GITHUB_REPOSITORY ?? "mewisme/camoucat-mirror";
 /** Releases published before this are not mirrored (the first 152 build). */
 const SINCE = "2026-07-01";
 const dryRun = process.argv.includes("--dry-run");
-/** Whether this run already marked a release "Latest". */
-let latestSet = false;
 
 const gh = (args, input) => execFileSync("gh", ["api", ...args], { input, encoding: "utf8", maxBuffer: 256 * 1024 * 1024 });
 const releases = (repo) => JSON.parse(gh(["--paginate", "--slurp", `repos/${repo}/releases?per_page=100`])).flat();
@@ -33,6 +31,10 @@ const notes = (r) =>
 
 const same = (a, b) => a.size === b.size && (!a.digest || !b.digest || a.digest === b.digest);
 
+/** Upstream renamed its files from "camoufox-" to "camoucat-"; the mirror uses one name for every release. */
+const mirrorName = (name) => name.replace(/^camoufox-/, "camoucat-");
+/** Browser releases are tagged by version; the font bundles are not and never become "Latest". */
+const isBrowser = (tag) => /^v\d/.test(tag);
 const lines = (text) => (text ?? "").replace(/\r\n/g, "\n").trimEnd();
 
 async function sha256(file) {
@@ -43,6 +45,7 @@ async function sha256(file) {
 
 /** Downloads one upstream asset, checks it against what upstream publishes, uploads it and removes the local copy. */
 async function copyAsset(asset, releaseId) {
+  const name = mirrorName(asset.name);
   const dir = mkdtempSync(join(tmpdir(), "mirror-"));
   const file = join(dir, "asset");
   const curl = (args, input) => execFileSync("curl", ["-fsSL", "--retry", "5", "--retry-all-errors", "--retry-delay", "10", ...args], { input, stdio: ["pipe", "ignore", "inherit"] });
@@ -52,7 +55,7 @@ async function copyAsset(asset, releaseId) {
     if (asset.digest && (await sha256(file)) !== asset.digest) throw new Error(`${asset.name}: SHA-256 differs from upstream`);
     // The token goes in on stdin: command lines are printed with the error when curl fails.
     curl(
-      ["-X", "POST", "-H", "@-", "-H", "Content-Type: application/octet-stream", "-T", file, `https://uploads.github.com/repos/${MIRROR}/releases/${releaseId}/assets?name=${encodeURIComponent(asset.name)}`],
+      ["-X", "POST", "-H", "@-", "-H", "Content-Type: application/octet-stream", "-T", file, `https://uploads.github.com/repos/${MIRROR}/releases/${releaseId}/assets?name=${encodeURIComponent(name)}`],
       `Authorization: Bearer ${process.env.GH_TOKEN}\n`,
     );
   } finally {
@@ -60,17 +63,28 @@ async function copyAsset(asset, releaseId) {
   }
 }
 
+/**
+ * "Latest" is the highest browser version published here that is not a prerelease (GitHub does not allow one). Consumers
+ * install "Latest", so a late change to an old release must not move it back.
+ */
+function settleLatest() {
+  const newest = releases(MIRROR)
+    .filter((r) => !r.draft && !r.prerelease && isBrowser(r.tag_name))
+    .sort((a, b) => b.tag_name.localeCompare(a.tag_name, "en", { numeric: true }))[0];
+  if (newest) send("PATCH", `repos/${MIRROR}/releases/${newest.id}`, { make_latest: "true" });
+}
+
 async function mirror(source, existing) {
   const meta = { name: source.name || source.tag_name, body: notes(source), prerelease: source.prerelease };
   if (dryRun) {
-    const missing = source.assets.filter((a) => !existing?.assets.some((b) => b.name === a.name && same(a, b)));
+    const missing = source.assets.filter((a) => !existing?.assets.some((b) => b.name === mirrorName(a.name) && same(a, b)));
     if (!existing || existing.draft || missing.length) console.log(`${source.tag_name}: ${missing.length} asset(s) to copy`);
     return;
   }
   const target = existing ?? send("POST", `repos/${MIRROR}/releases`, { tag_name: source.tag_name, draft: true, ...meta });
   const changed = [];
   for (const asset of source.assets) {
-    const have = target.assets.find((a) => a.name === asset.name);
+    const have = target.assets.find((a) => a.name === mirrorName(asset.name));
     if (have?.state === "uploaded") {
       // A backup keeps the copy it has: a replaced upstream file is reported, never overwritten.
       if (!same(asset, have)) changed.push(asset.name);
@@ -82,12 +96,11 @@ async function mirror(source, existing) {
   }
   // Published only when complete, so a visible release never lacks a file it had upstream at this time.
   // Later changes upstream (prerelease to release and back, title, notes, added files) are carried over.
-  const added = source.assets.some((a) => !target.assets.some((b) => b.name === a.name && b.state === "uploaded"));
+  const added = source.assets.some((a) => !target.assets.some((b) => b.name === mirrorName(a.name) && b.state === "uploaded"));
   if (target.draft || added || target.prerelease !== meta.prerelease || target.name !== meta.name || lines(target.body) !== lines(meta.body)) {
-    // The release just synced becomes "Latest"; GitHub does not allow that for a prerelease.
-    send("PATCH", `repos/${MIRROR}/releases/${target.id}`, { ...meta, draft: false, make_latest: meta.prerelease ? "false" : "true" });
-    latestSet ||= !meta.prerelease;
-    console.log(`${source.tag_name}: synced${meta.prerelease ? " (prerelease)" : ", latest"}`);
+    send("PATCH", `repos/${MIRROR}/releases/${target.id}`, { ...meta, draft: false, make_latest: "false" });
+    console.log(`${source.tag_name}: synced${meta.prerelease ? " (prerelease)" : ""}`);
+    settleLatest();
   }
   if (changed.length) throw new Error(`upstream replaced ${changed.join(", ")}; the mirrored copy was kept`);
 }
@@ -96,7 +109,8 @@ const mirrored = new Map(releases(MIRROR).map((r) => [r.tag_name, r]));
 // Only what upstream has is visited, so a release or file deleted upstream stays in the mirror.
 const wanted = releases(UPSTREAM)
   .filter((r) => !r.draft && (r.assets.length > 0 || mirrored.has(r.tag_name)) && r.published_at >= SINCE)
-  .sort((a, b) => a.published_at.localeCompare(b.published_at));
+  // Newest first: what consumers install is there soonest.
+  .sort((a, b) => b.published_at.localeCompare(a.published_at));
 
 let failed = 0;
 for (const release of wanted) {
@@ -107,13 +121,6 @@ for (const release of wanted) {
     console.error(`::error::${release.tag_name}: ${error.message}`);
   }
 }
-// A run that marked nothing still points Latest at the newest release that is published here.
-if (!latestSet && !dryRun) {
-  const stable = new Set(wanted.filter((r) => !r.prerelease).map((r) => r.tag_name));
-  const newest = releases(MIRROR)
-    .filter((r) => !r.draft && !r.prerelease && stable.has(r.tag_name))
-    .sort((a, b) => wanted.findIndex((w) => w.tag_name === b.tag_name) - wanted.findIndex((w) => w.tag_name === a.tag_name))[0];
-  if (newest) send("PATCH", `repos/${MIRROR}/releases/${newest.id}`, { make_latest: "true" });
-}
+if (!dryRun) settleLatest();
 console.log(`${wanted.length} release(s) upstream since ${SINCE}, ${failed} failed`);
 process.exitCode = failed ? 1 : 0;
