@@ -14,6 +14,8 @@ const MIRROR = process.env.GITHUB_REPOSITORY ?? "mewisme/camoufox-mirror";
 /** Releases published before this are not mirrored (the first 152 build). */
 const SINCE = "2026-07-01";
 const dryRun = process.argv.includes("--dry-run");
+/** Whether this run already marked a release "Latest". */
+let latestSet = false;
 
 const gh = (args, input) => execFileSync("gh", ["api", ...args], { input, encoding: "utf8", maxBuffer: 256 * 1024 * 1024 });
 const releases = (repo) => JSON.parse(gh(["--paginate", "--slurp", `repos/${repo}/releases?per_page=100`])).flat();
@@ -43,18 +45,16 @@ async function sha256(file) {
 async function copyAsset(asset, releaseId) {
   const dir = mkdtempSync(join(tmpdir(), "mirror-"));
   const file = join(dir, "asset");
-  const curl = (args) => execFileSync("curl", ["-fsSL", "--retry", "5", "--retry-all-errors", "--retry-delay", "10", ...args], { stdio: ["ignore", "ignore", "inherit"] });
+  const curl = (args, input) => execFileSync("curl", ["-fsSL", "--retry", "5", "--retry-all-errors", "--retry-delay", "10", ...args], { input, stdio: ["pipe", "ignore", "inherit"] });
   try {
     curl(["-o", file, asset.browser_download_url]);
     if (statSync(file).size !== asset.size) throw new Error(`${asset.name}: downloaded size differs from upstream`);
     if (asset.digest && (await sha256(file)) !== asset.digest) throw new Error(`${asset.name}: SHA-256 differs from upstream`);
-    curl([
-      "-X", "POST",
-      "-H", `Authorization: Bearer ${process.env.GH_TOKEN}`,
-      "-H", "Content-Type: application/octet-stream",
-      "-T", file,
-      `https://uploads.github.com/repos/${MIRROR}/releases/${releaseId}/assets?name=${encodeURIComponent(asset.name)}`,
-    ]);
+    // The token goes in on stdin: command lines are printed with the error when curl fails.
+    curl(
+      ["-X", "POST", "-H", "@-", "-H", "Content-Type: application/octet-stream", "-T", file, `https://uploads.github.com/repos/${MIRROR}/releases/${releaseId}/assets?name=${encodeURIComponent(asset.name)}`],
+      `Authorization: Bearer ${process.env.GH_TOKEN}\n`,
+    );
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -86,6 +86,7 @@ async function mirror(source, existing) {
   if (target.draft || added || target.prerelease !== meta.prerelease || target.name !== meta.name || lines(target.body) !== lines(meta.body)) {
     // The release just synced becomes "Latest"; GitHub does not allow that for a prerelease.
     send("PATCH", `repos/${MIRROR}/releases/${target.id}`, { ...meta, draft: false, make_latest: meta.prerelease ? "false" : "true" });
+    latestSet ||= !meta.prerelease;
     console.log(`${source.tag_name}: synced${meta.prerelease ? " (prerelease)" : ", latest"}`);
   }
   if (changed.length) throw new Error(`upstream replaced ${changed.join(", ")}; the mirrored copy was kept`);
@@ -105,6 +106,14 @@ for (const release of wanted) {
     failed++;
     console.error(`::error::${release.tag_name}: ${error.message}`);
   }
+}
+// A run that marked nothing still points Latest at the newest release that is published here.
+if (!latestSet && !dryRun) {
+  const stable = new Set(wanted.filter((r) => !r.prerelease).map((r) => r.tag_name));
+  const newest = releases(MIRROR)
+    .filter((r) => !r.draft && !r.prerelease && stable.has(r.tag_name))
+    .sort((a, b) => wanted.findIndex((w) => w.tag_name === b.tag_name) - wanted.findIndex((w) => w.tag_name === a.tag_name))[0];
+  if (newest) send("PATCH", `repos/${MIRROR}/releases/${newest.id}`, { make_latest: "true" });
 }
 console.log(`${wanted.length} release(s) upstream since ${SINCE}, ${failed} failed`);
 process.exitCode = failed ? 1 : 0;
