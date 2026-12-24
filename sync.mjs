@@ -31,6 +31,8 @@ const notes = (r) =>
 
 const same = (a, b) => a.size === b.size && (!a.digest || !b.digest || a.digest === b.digest);
 
+const lines = (text) => (text ?? "").replace(/\r\n/g, "\n").trimEnd();
+
 async function sha256(file) {
   const hash = createHash("sha256");
   await pipeline(createReadStream(file), hash);
@@ -79,16 +81,20 @@ async function mirror(source, existing) {
     await copyAsset(asset, target.id);
   }
   // Published only when complete, so a visible release never lacks a file it had upstream at this time.
-  if (target.draft || target.prerelease !== meta.prerelease || target.name !== meta.name) {
-    send("PATCH", `repos/${MIRROR}/releases/${target.id}`, { ...meta, draft: false, make_latest: "legacy" });
-    console.log(`${source.tag_name}: published`);
+  // Later changes upstream (prerelease to release and back, title, notes, added files) are carried over.
+  const added = source.assets.some((a) => !target.assets.some((b) => b.name === a.name && b.state === "uploaded"));
+  if (target.draft || added || target.prerelease !== meta.prerelease || target.name !== meta.name || lines(target.body) !== lines(meta.body)) {
+    // The release just synced becomes "Latest"; GitHub does not allow that for a prerelease.
+    send("PATCH", `repos/${MIRROR}/releases/${target.id}`, { ...meta, draft: false, make_latest: meta.prerelease ? "false" : "true" });
+    console.log(`${source.tag_name}: synced${meta.prerelease ? " (prerelease)" : ", latest"}`);
   }
   if (changed.length) throw new Error(`upstream replaced ${changed.join(", ")}; the mirrored copy was kept`);
 }
 
 const mirrored = new Map(releases(MIRROR).map((r) => [r.tag_name, r]));
+// Only what upstream has is visited, so a release or file deleted upstream stays in the mirror.
 const wanted = releases(UPSTREAM)
-  .filter((r) => !r.draft && r.assets.length > 0 && r.published_at >= SINCE)
+  .filter((r) => !r.draft && (r.assets.length > 0 || mirrored.has(r.tag_name)) && r.published_at >= SINCE)
   .sort((a, b) => a.published_at.localeCompare(b.published_at));
 
 let failed = 0;
